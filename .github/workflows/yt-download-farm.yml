@@ -25,6 +25,7 @@ jobs:
             curl -s --max-time 5 -x socks5h://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep -q "warp=on" && break
             sleep 2
           done
+          curl -s --max-time 10 -x socks5h://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep -E "warp=|loc="
 
       - name: Install yt-dlp, ffmpeg and Deno
         run: |
@@ -49,7 +50,8 @@ jobs:
               dest = out / f"{vid}.mp4"
               for attempt in range(3):
                   subprocess.run([
-                      "yt-dlp", "--proxy", "socks5h://127.0.0.1:40000",
+                      "yt-dlp",
+                      "--proxy", "socks5h://127.0.0.1:40000",
                       "--js-runtimes", "deno",
                       "--remote-components", "ejs:github",
                       "--extractor-args", "youtube:player_client=default,mweb",
