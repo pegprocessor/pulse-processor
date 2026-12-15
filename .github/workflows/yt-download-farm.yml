@@ -16,15 +16,28 @@ jobs:
   download:
     runs-on: ubuntu-latest
     steps:
-      - name: Install yt-dlp and ffmpeg
+      - name: Install Cloudflare WARP
         run: |
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
           sudo apt-get update
-          sudo apt-get install -y ffmpeg
+          sudo apt-get install -y cloudflare-warp
+          warp-cli registration new
+          warp-cli connect
+          sleep 5
+          curl -s https://ifconfig.me
+
+      - name: Install yt-dlp and Deno
+        run: |
           pip install -U yt-dlp
+          curl -fsSL https://deno.land/install.sh | sh
+          echo "$HOME/.deno/bin" >> $GITHUB_PATH
 
       - name: Download video
         run: |
           yt-dlp -f "best[ext=mp4]/best" \
+            --extractor-args "youtube:player_client=tv,web_embedded;player_skip=webpage" \
+            --force-ipv4 \
             -o "downloads/%(id)s.%(ext)s" \
             "${{ inputs.video_url }}"
 
