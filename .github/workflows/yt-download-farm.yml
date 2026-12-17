@@ -51,7 +51,6 @@ jobs:
           curl -fsSL https://deno.land/install.sh | sh
           echo "$HOME/.deno/bin" >> "$GITHUB_PATH"
 
-      # >>> THIS STEP WAS MISSING IN MY REWRITE — THIS IS THE FIX <<<
       - name: Install bgutil POT provider (PO Token generator)
         timeout-minutes: 3
         run: |
@@ -65,7 +64,6 @@ jobs:
           nohup node build/main.js --port 4416 >/tmp/bgutil.log 2>&1 &
           sleep 2
           curl -s http://127.0.0.1:4416/ping && echo " (POT provider up)"
-          # install the matching yt-dlp plugin
           pip install -U bgutil-ytdlp-pot-provider
 
       - name: Download all tracks in parallel
