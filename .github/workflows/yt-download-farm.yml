@@ -15,7 +15,7 @@ concurrency:
 jobs:
   download:
     runs-on: ubuntu-22.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     permissions:
       contents: read
       actions: write
@@ -53,11 +53,11 @@ jobs:
           curl -s http://127.0.0.1:4416/ping && echo " (POT up)"
           pip install -U bgutil-ytdlp-pot-provider >/dev/null 2>&1
 
-      - name: Install yt-dlp, ffmpeg and Deno
+      - name: Install yt-dlp, ffmpeg, Deno and ytagent
         timeout-minutes: 8
         run: |
           set -euo pipefail
-          pip install -U yt-dlp
+          pip install -U yt-dlp ytagent-cli
 
           for attempt in 1 2 3; do
             echo "== apt attempt $attempt =="
@@ -78,8 +78,8 @@ jobs:
           curl -fsSL https://deno.land/install.sh | sh
           echo "$HOME/.deno/bin" >> "$GITHUB_PATH"
 
-      - name: Download all tracks (proxy farm -> WARP IPv6 backup)
-        timeout-minutes: 15
+      - name: Download all tracks (WARP -> Cobalt relays -> Invidious -> Piped)
+        timeout-minutes: 22
         env:
           URLS_JSON: ${{ inputs.urls_json }}
         run: |
@@ -90,8 +90,12 @@ jobs:
           items = json.loads(open("/tmp/urls.json").read())
           out = pathlib.Path("downloads"); out.mkdir(exist_ok=True)
           FORMAT = "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b"
+          DEADLINE = time.time() + 20 * 60
 
-          def try_one(url, dest, proxy=None, clients="web,mweb", timeout=45):
+          def vid_of(url):
+              return url.split("v=")[-1].split("&")[0]
+
+          def ytdlp_try(url, dest, proxy=None, clients="web,mweb", timeout=45):
               cmd = [
                   "yt-dlp",
                   "--js-runtimes", "deno",
@@ -118,20 +122,121 @@ jobs:
                   return False, "__LOGIN__"
               if "Requested format is not available" in combined:
                   return False, "__FORMAT__"
-              return False, combined[-200:]
+              return False, combined[-160:]
 
-          def download_all(proxy, label):
+          def ytagent_try(url, dest, method, timeout=45):
+              cmd = ["ytagent", "download", url, "--out-dir", str(out),
+                     "--method", method, "--timeout", str(timeout), "--json"]
+              try:
+                  proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 45)
+              except subprocess.TimeoutExpired:
+                  return False, "__TIMEOUT__"
+              txt = (proc.stdout or "").strip()
+              res = None
+              if txt:
+                  try:
+                      res = json.loads(txt)
+                  except Exception:
+                      i = txt.find("{"); j = txt.rfind("}")
+                      if i >= 0 and j > i:
+                          try:
+                              res = json.loads(txt[i:j+1])
+                          except Exception:
+                              res = None
+              if res and res.get("ok") and dest.exists() and dest.stat().st_size > 100_000:
+                  return True, method
+              err = ""
+              if res:
+                  err = str(res.get("error") or res.get("message") or "")[:160]
+              if not err:
+                  err = ((proc.stderr or "") + (proc.stdout or ""))[-160:]
+              return False, err
+
+          _COBALT_CACHE = {"t": 0, "urls": []}
+
+          def cobalt_instances():
+              now = time.time()
+              if _COBALT_CACHE["urls"] and now - _COBALT_CACHE["t"] < 300:
+                  return _COBALT_CACHE["urls"]
+              urls = []
+              for api in ["https://cobalt.directory/api/working?type=api",
+                          "https://cobalt.directory/api/tests"]:
+                  try:
+                      req = urllib.request.Request(api, headers={"User-Agent": "Mozilla/5.0"})
+                      with urllib.request.urlopen(req, timeout=20) as r:
+                          data = json.loads(r.read().decode("utf-8", "ignore"))
+                      def walk(o):
+                          if isinstance(o, str):
+                              if o.startswith("http"):
+                                  urls.append(o.rstrip("/"))
+                          elif isinstance(o, dict):
+                              for v in o.values(): walk(v)
+                          elif isinstance(o, list):
+                              for v in o: walk(v)
+                      walk(data)
+                  except Exception as e:
+                      print(f"  cobalt.directory {api}: {e}", flush=True)
+              uniq = []
+              for u in urls:
+                  if u not in uniq:
+                      uniq.append(u)
+              _COBALT_CACHE["t"] = now
+              _COBALT_CACHE["urls"] = uniq
+              return uniq
+
+          def cobalt_direct(url, dest, budget=120):
+              insts = cobalt_instances()
+              print(f"  cobalt.directory: {len(insts)} instance URLs", flush=True)
+              stop = time.time() + budget
+              for inst in insts[:60]:
+                  if time.time() > stop or time.time() > DEADLINE:
+                      break
+                  payload = {"url": url, "videoQuality": "720",
+                             "filenameStyle": "basic", "downloadMode": "auto"}
+                  try:
+                      req = urllib.request.Request(
+                          inst + "/", data=json.dumps(payload).encode(), method="POST",
+                          headers={"Accept": "application/json",
+                                   "Content-Type": "application/json",
+                                   "User-Agent": "Mozilla/5.0"})
+                      with urllib.request.urlopen(req, timeout=20) as r:
+                          res = json.loads(r.read().decode("utf-8", "ignore"))
+                  except Exception:
+                      continue
+                  st = res.get("status")
+                  dl = None
+                  if st in ("tunnel", "redirect"):
+                      dl = res.get("url")
+                  elif st == "picker" and res.get("picker"):
+                      dl = res["picker"][0].get("url")
+                  if not dl:
+                      continue
+                  try:
+                      subprocess.run(["curl", "-sL", "--max-time", "150", "-o", str(dest), dl],
+                                     timeout=170, check=False)
+                  except Exception:
+                      continue
+                  if dest.exists() and dest.stat().st_size > 100_000:
+                      return True, f"cobalt:{inst}"
+                  if dest.exists():
+                      dest.unlink()
+              return False, "__COBALT_FAIL__"
+
+          def run_tier(name, attempt):
               failed = []
               def dl(item):
                   candidates = item["urls"] if "urls" in item else [item["url"]]
                   for idx, url in enumerate(candidates, 1):
-                      vid = url.split("v=")[-1].split("&")[0]
+                      if time.time() > DEADLINE:
+                          return item.get("id") or "unknown"
+                      vid = vid_of(url)
                       dest = out / f"{vid}.mp4"
                       if dest.exists() and dest.stat().st_size > 100_000:
-                          print(f"OK {vid} (cached)", flush=True); return None
-                      ok, msg = try_one(url, dest, proxy=proxy, clients="web,mweb")
+                          print(f"OK {vid} (cached)", flush=True)
+                          return None
+                      ok, msg = attempt(url, dest)
                       if ok:
-                          print(f"OK {vid} (candidate {idx}/{len(candidates)}, {label})", flush=True)
+                          print(f"OK {vid} (candidate {idx}/{len(candidates)}, {name})", flush=True)
                           return None
                       print(f"  candidate {idx} failed: {vid} ({msg})", flush=True)
                   return item.get("id") or "unknown"
@@ -140,73 +245,6 @@ jobs:
                       if r:
                           failed.append(r)
               return failed
-
-          # === TIER 1: free proxy farm (persistent hunt) ===
-          print("=== TIER 1: free proxy farm (persistent) ===", flush=True)
-          PROXY_LIST_URLS = [
-              "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/socks5.txt",
-              "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt",
-              "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt",
-          ]
-
-          def fetch_proxies():
-              proxies = []
-              for u in PROXY_LIST_URLS:
-                  try:
-                      req = urllib.request.Request(u, headers={"User-Agent": "curl/7"})
-                      with urllib.request.urlopen(req, timeout=15) as r:
-                          for line in r.read().decode("utf-8", "ignore").splitlines():
-                              line = line.strip()
-                              if line and not line.startswith("#"):
-                                  proxies.append(f"socks5h://{line}")
-                  except Exception as e:
-                      print(f"  proxy list {u}: {e}", flush=True)
-              seen = set(); unique = []
-              for p in proxies:
-                  if p not in seen:
-                      seen.add(p); unique.append(p)
-              return unique
-
-          def probe_proxy(proxy):
-              first_url = items[0]["urls"][0] if "urls" in items[0] else items[0]["url"]
-              f_vid = first_url.split("v=")[-1].split("&")[0]
-              dest = out / f"{f_vid}.mp4"
-              if dest.exists() and dest.stat().st_size > 100_000:
-                  return True
-              ok, _ = try_one(first_url, dest, proxy=proxy, clients="web,mweb", timeout=30)
-              return ok
-
-          proxies = fetch_proxies()
-          print(f"  fetched {len(proxies)} candidate proxies", flush=True)
-
-          step_start = time.time()
-          SAFETY_DEADLINE = step_start + 13 * 60
-          found_proxy = None
-
-          while proxies and time.time() < SAFETY_DEADLINE:
-              batch = proxies[:10]
-              proxies = proxies[10:]
-              print(f"  testing batch of {len(batch)} (remaining {len(proxies)})", flush=True)
-              with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
-                  results = list(ex.map(probe_proxy, batch))
-              for i, ok in enumerate(results):
-                  if ok:
-                      found_proxy = batch[i]
-                      print(f"  WORKING PROXY FOUND: {found_proxy}", flush=True)
-                      break
-              if found_proxy:
-                  break
-
-          if found_proxy:
-              failed = download_all(proxy=found_proxy, label="proxyfarm")
-              if not failed:
-                  print("ALL DONE via proxy farm", flush=True); sys.exit(0)
-              print(f"Partial via proxy farm: {len(failed)} failed. Continuing hunt...", flush=True)
-          else:
-              print("  no working proxy found within time window", flush=True)
-
-          # === TIER 2: WARP IPv6 backup ===
-          print("\n=== TIER 2: WARP IPv6 backup ===", flush=True)
 
           def rotate_warp():
               subprocess.run(["sudo", "warp-cli", "--accept-tos", "disconnect"], timeout=15, capture_output=True)
@@ -228,17 +266,40 @@ jobs:
                   time.sleep(2)
               return None
 
+          # --- TIER 1: WARP (first, as requested) ---
+          print("=== TIER 1: WARP IPv6 rotation x3 ===", flush=True)
           for rot in range(1, 4):
-              if time.time() >= SAFETY_DEADLINE:
-                  print("  time budget exhausted; skipping further WARP rotations", flush=True)
-                  break
               print(f"\n--- WARP rotation {rot}/3 ---", flush=True)
-              failed = download_all(proxy="socks5h://127.0.0.1:40000", label=f"warp-r{rot}")
+              failed = run_tier("warp", lambda url, dest: ytdlp_try(url, dest, proxy="socks5h://127.0.0.1:40000"))
               if not failed:
-                  print("ALL DONE via WARP IPv6", flush=True); sys.exit(0)
+                  print("ALL DONE via WARP", flush=True); sys.exit(0)
               rotate_warp()
 
-          print("\n::error::All tiers exhausted (proxy farm + WARP IPv6).", flush=True)
+          # --- TIER 2: Cobalt community relays (server-side fetch) ---
+          print("\n=== TIER 2: Cobalt community relays (server-side fetch) ===", flush=True)
+          def tier2(url, dest):
+              ok, msg = ytagent_try(url, dest, "cobalt_community")
+              if ok:
+                  return True, msg
+              print(f"  ytagent cobalt_community failed ({msg}); trying direct cobalt relays", flush=True)
+              return cobalt_direct(url, dest)
+          failed = run_tier("cobalt", tier2)
+          if not failed:
+              print("ALL DONE via Cobalt relays", flush=True); sys.exit(0)
+
+          # --- TIER 3: Invidious local=true proxy ---
+          print("\n=== TIER 3: Invidious local proxy ===", flush=True)
+          failed = run_tier("invidious", lambda url, dest: ytagent_try(url, dest, "invidious"))
+          if not failed:
+              print("ALL DONE via Invidious", flush=True); sys.exit(0)
+
+          # --- TIER 4: Piped public instances ---
+          print("\n=== TIER 4: Piped public instances ===", flush=True)
+          failed = run_tier("piped", lambda url, dest: ytagent_try(url, dest, "piped"))
+          if not failed:
+              print("ALL DONE via Piped", flush=True); sys.exit(0)
+
+          print("\n::error::All tiers exhausted (WARP + Cobalt relays + Invidious + Piped).", flush=True)
           sys.exit(1)
           PYINNER
 
@@ -260,7 +321,7 @@ jobs:
     steps:
       - name: Re-run failed job on a fresh runner
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GH_PAT }}
           GH_REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
         run: |
