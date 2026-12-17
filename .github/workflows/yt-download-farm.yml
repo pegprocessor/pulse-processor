@@ -15,13 +15,13 @@ concurrency:
 jobs:
   download:
     runs-on: ubuntu-22.04
-    timeout-minutes: 20
+    timeout-minutes: 15
     permissions:
       contents: read
       actions: write
     steps:
-      - name: Install Cloudflare WARP + POT provider
-        timeout-minutes: 5
+      - name: Install Cloudflare WARP + Tor + POT provider
+        timeout-minutes: 6
         run: |
           set -uo pipefail
           curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg \
@@ -29,18 +29,13 @@ jobs:
           echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ jammy main" \
             | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
           sudo apt-get update -qq
-          sudo apt-get install -y -qq cloudflare-warp
+          sudo apt-get install -y -qq cloudflare-warp tor
           timeout -k 5 30s sudo warp-cli --accept-tos registration new || echo "register rc=$?"
           timeout -k 5 15s sudo warp-cli --accept-tos mode proxy || echo "mode rc=$?"
           timeout -k 5 45s sudo warp-cli --accept-tos connect || echo "connect rc=$?"
 
-          ok=0
-          for i in $(seq 1 15); do
-            out=$(curl -s --max-time 5 -x socks5h://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace || true)
-            if echo "$out" | grep -q "warp=on"; then ok=1; echo "$out" | grep -E "^ip=|^loc="; break; fi
-            echo "waiting warp=on ($i/15)"; sleep 3
-          done
-          if [ "$ok" != "1" ]; then echo "::error::initial WARP connect failed"; exit 1; fi
+          sudo systemctl start tor || true
+          sleep 2
 
           curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash - >/dev/null 2>&1
           sudo apt-get install -y -qq nodejs
@@ -62,140 +57,17 @@ jobs:
           curl -fsSL https://deno.land/install.sh | sh
           echo "$HOME/.deno/bin" >> "$GITHUB_PATH"
 
-      - name: Download all tracks (proxy farm → WARP IPv6 backup)
-        timeout-minutes: 15
+      - name: Download all tracks (multi-provider fallback, POT forced)
+        timeout-minutes: 10
         env:
           URLS_JSON: ${{ inputs.urls_json }}
         run: |
           echo "$URLS_JSON" > /tmp/urls.json
           python3 - << 'PY'
-          import json, subprocess, concurrent.futures, pathlib, sys, time, urllib.request
+          import json, subprocess, concurrent.futures, pathlib, sys, time
 
           items = json.loads(open("/tmp/urls.json").read())
           out = pathlib.Path("downloads"); out.mkdir(exist_ok=True)
-          FORMAT = "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b"
-
-          def try_one(url, dest, proxy=None, clients="web,mweb", timeout=45):
-              cmd = [
-                  "yt-dlp",
-                  "--js-runtimes", "deno",
-                  "--remote-components", "ejs:github",
-                  "--extractor-args", f"youtube:player_client={clients};fetch_pot=always",
-                  "--extractor-args", "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416",
-                  "-f", FORMAT,
-                  "-o", str(out / "%(id)s.%(ext)s"),
-                  "--no-warnings",
-                  url,
-              ]
-              if proxy:
-                  cmd += ["--proxy", proxy]
-              try:
-                  proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-              except subprocess.TimeoutExpired:
-                  return False, "__TIMEOUT__"
-              combined = (proc.stdout or "") + (proc.stderr or "")
-              if dest.exists() and dest.stat().st_size > 100_000:
-                  return True, "ok"
-              if "The page needs to be reloaded" in combined:
-                  return False, "__RATELIMIT__"
-              if "Sign in to confirm" in combined:
-                  return False, "__LOGIN__"
-              if "Requested format is not available" in combined:
-                  return False, "__FORMAT__"
-              return False, combined[-200:]
-
-          def download_all(proxy, label):
-              failed = []
-              def dl(item):
-                  candidates = item["urls"] if "urls" in item else [item["url"]]
-                  for idx, url in enumerate(candidates, 1):
-                      vid = url.split("v=")[-1].split("&")[0]
-                      dest = out / f"{vid}.mp4"
-                      if dest.exists() and dest.stat().st_size > 100_000:
-                          print(f"OK {vid} (cached)", flush=True); return None
-                      ok, msg = try_one(url, dest, proxy=proxy, clients="web,mweb")
-                      if ok:
-                          print(f"OK {vid} (candidate {idx}/{len(candidates)}, {label})", flush=True)
-                          return None
-                      print(f"  candidate {idx} failed: {vid} ({msg})", flush=True)
-                  return item.get("id") or "unknown"
-              with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-                  for r in ex.map(dl, items):
-                      if r:
-                          failed.append(r)
-              return failed
-
-          # =========================================================
-          # TIER 1: proxy farm — persistent hunt until a clean IP is found
-          # =========================================================
-          print("=== TIER 1: free proxy farm (persistent) ===", flush=True)
-
-          PROXY_LIST_URLS = [
-              "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/socks5.txt",
-              "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt",
-              "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt",
-          ]
-
-          def fetch_proxies():
-              proxies = []
-              for u in PROXY_LIST_URLS:
-                  try:
-                      req = urllib.request.Request(u, headers={"User-Agent": "curl/7"})
-                      with urllib.request.urlopen(req, timeout=15) as r:
-                          for line in r.read().decode("utf-8", "ignore").splitlines():
-                              line = line.strip()
-                              if line and not line.startswith("#"):
-                                  proxies.append(f"socks5h://{line}")
-                  except Exception as e:
-                      print(f"  proxy list {u}: {e}", flush=True)
-              seen = set(); unique = []
-              for p in proxies:
-                  if p not in seen:
-                      seen.add(p); unique.append(p)
-              return unique
-
-          def probe_proxy(proxy):
-              first_url = items[0]["urls"][0] if "urls" in items[0] else items[0]["url"]
-              f_vid = first_url.split("v=")[-1].split("&")[0]
-              dest = out / f"{f_vid}.mp4"
-              if dest.exists() and dest.stat().st_size > 100_000:
-                  return True
-              ok, _ = try_one(first_url, dest, proxy=proxy, clients="web,mweb", timeout=30)
-              return ok
-
-          proxies = fetch_proxies()
-          print(f"  fetched {len(proxies)} candidate proxies", flush=True)
-
-          step_start = time.time()
-          SAFETY_DEADLINE = step_start + 13 * 60   # leave ~2 min buffer
-          found_proxy = None
-
-          while proxies and time.time() < SAFETY_DEADLINE:
-              batch = proxies[:10]
-              proxies = proxies[10:]
-              print(f"  testing batch of {len(batch)} (remaining {len(proxies)})", flush=True)
-              with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
-                  results = list(ex.map(probe_proxy, batch))
-              for i, ok in enumerate(results):
-                  if ok:
-                      found_proxy = batch[i]
-                      print(f"  WORKING PROXY FOUND: {found_proxy}", flush=True)
-                      break
-              if found_proxy:
-                  break
-
-          if found_proxy:
-              failed = download_all(proxy=found_proxy, label="proxyfarm")
-              if not failed:
-                  print("ALL DONE via proxy farm", flush=True); sys.exit(0)
-              print(f"Partial via proxy farm: {len(failed)} failed. Continuing hunt...", flush=True)
-          else:
-              print("  no working proxy found within time window", flush=True)
-
-          # =========================================================
-          # TIER 2: WARP IPv6 backup (rotate, try a few times)
-          # =========================================================
-          print("\n=== TIER 2: WARP IPv6 backup ===", flush=True)
 
           def rotate_warp():
               subprocess.run(["sudo", "warp-cli", "--accept-tos", "disconnect"], timeout=15, capture_output=True)
@@ -217,17 +89,96 @@ jobs:
                   time.sleep(2)
               return None
 
+          CLIENT_MODES = [
+              ("web,mweb",   "web,mweb"),
+              ("tv",         "tv"),
+              ("web_safari", "web_safari"),
+              ("mweb",       "mweb"),
+          ]
+
+          FORMAT = "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b"
+
+          def try_one(url, dest, proxy=None, clients="web,mweb", timeout=120):
+              cmd = [
+                  "yt-dlp",
+                  "--js-runtimes", "deno",
+                  "--remote-components", "ejs:github",
+                  "--extractor-args", f"youtube:player_client={clients};fetch_pot=always",
+                  "--extractor-args", "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416",
+                  "-f", FORMAT,
+                  "-o", str(out / "%(id)s.%(ext)s"),
+                  url,
+              ]
+              if proxy:
+                  cmd += ["--proxy", proxy]
+              proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+              combined = (proc.stdout or "") + (proc.stderr or "")
+              if dest.exists() and dest.stat().st_size > 100_000:
+                  return True, "ok"
+              if "The page needs to be reloaded" in combined:
+                  return False, "__RATELIMIT__"
+              if "Sign in to confirm" in combined:
+                  return False, "__LOGIN__"
+              if "Requested format is not available" in combined:
+                  return False, "__FORMAT__"
+              if "403" in combined:
+                  return False, "__403__"
+              return False, combined[-200:]
+
+          def download_all(proxy=None, clients="web,mweb", label=""):
+              failed = []
+              def dl(item):
+                  candidates = item["urls"] if "urls" in item else [item["url"]]
+                  for idx, url in enumerate(candidates, 1):
+                      vid = url.split("v=")[-1].split("&")[0]
+                      dest = out / f"{vid}.mp4"
+                      if dest.exists() and dest.stat().st_size > 100_000:
+                          print(f"OK {vid} (cached)", flush=True); return None
+                      ok, msg = try_one(url, dest, proxy, clients)
+                      if ok:
+                          print(f"OK {vid} (candidate {idx}/{len(candidates)}, {label})", flush=True)
+                          return None
+                      print(f"  candidate {idx} failed: {vid} ({msg})", flush=True)
+                  return item.get("id") or "unknown"
+              with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                  for r in ex.map(dl, items):
+                      if r:
+                          failed.append(r)
+              return failed
+
+          print("=== TIER 1: WARP rotation x3 (client=web,mweb, POT forced) ===", flush=True)
           for rot in range(1, 4):
-              if time.time() >= SAFETY_DEADLINE:
-                  print("  time budget exhausted; skipping further WARP rotations", flush=True)
-                  break
               print(f"\n--- WARP rotation {rot}/3 ---", flush=True)
-              failed = download_all(proxy="socks5h://127.0.0.1:40000", label=f"warp-r{rot}")
+              failed = download_all(proxy="socks5h://127.0.0.1:40000", clients="web,mweb", label=f"warp-r{rot}")
               if not failed:
-                  print("ALL DONE via WARP IPv6", flush=True); sys.exit(0)
+                  print("ALL DONE via WARP+web", flush=True); sys.exit(0)
               rotate_warp()
 
-          print("\n::error::All tiers exhausted (proxy farm + WARP IPv6).", flush=True)
+          print("\n=== TIER 2: WARP rotation x2 (client=tv) ===", flush=True)
+          for rot in range(1, 3):
+              print(f"\n--- WARP rotation {rot}/2 (tv) ---", flush=True)
+              failed = download_all(proxy="socks5h://127.0.0.1:40000", clients="tv", label=f"warp-tv-r{rot}")
+              if not failed:
+                  print("ALL DONE via WARP+tv", flush=True); sys.exit(0)
+              rotate_warp()
+
+          print("\n=== TIER 3: Tor rotation x2 (client=web,mweb) ===", flush=True)
+          for rot in range(1, 3):
+              print(f"\n--- Tor rotation {rot}/2 ---", flush=True)
+              failed = download_all(proxy="socks5h://127.0.0.1:9050", clients="web,mweb", label=f"tor-r{rot}")
+              if not failed:
+                  print("ALL DONE via Tor+web", flush=True); sys.exit(0)
+              subprocess.run(["sudo", "systemctl", "restart", "tor"], timeout=15, capture_output=True)
+              time.sleep(5)
+
+          print("\n=== TIER 4: Direct + all client sets ===", flush=True)
+          for cname, clients in CLIENT_MODES:
+              print(f"\n--- Client mode: {cname} (direct) ---", flush=True)
+              failed = download_all(proxy=None, clients=clients, label=f"direct-{cname}")
+              if not failed:
+                  print(f"ALL DONE via direct-{cname}", flush=True); sys.exit(0)
+
+          print("\n::error::All tiers exhausted.", flush=True)
           sys.exit(1)
           PY
 
