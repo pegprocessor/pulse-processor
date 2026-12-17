@@ -15,13 +15,13 @@ concurrency:
 jobs:
   download:
     runs-on: ubuntu-22.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     permissions:
       contents: read
       actions: write
     steps:
       - name: Install Cloudflare WARP + POT provider
-        timeout-minutes: 5
+        timeout-minutes: 6
         run: |
           set -uo pipefail
           curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg \
@@ -29,7 +29,7 @@ jobs:
           echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ jammy main" \
             | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
           sudo apt-get update -qq
-          sudo apt-get install -y -qq cloudflare-warp
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 -o Acquire::Retries=3 -y install -qq cloudflare-warp
           timeout -k 5 30s sudo warp-cli --accept-tos registration new || echo "register rc=$?"
           timeout -k 5 15s sudo warp-cli --accept-tos mode proxy || echo "mode rc=$?"
           timeout -k 5 45s sudo warp-cli --accept-tos connect || echo "connect rc=$?"
@@ -43,7 +43,7 @@ jobs:
           if [ "$ok" != "1" ]; then echo "::error::initial WARP connect failed"; exit 1; fi
 
           curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash - >/dev/null 2>&1
-          sudo apt-get install -y -qq nodejs
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 -y install -qq nodejs
           git clone --depth 1 https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git /tmp/bgutil
           cd /tmp/bgutil/server
           npm install --silent
@@ -54,11 +54,27 @@ jobs:
           pip install -U bgutil-ytdlp-pot-provider >/dev/null 2>&1
 
       - name: Install yt-dlp, ffmpeg and Deno
-        timeout-minutes: 4
+        timeout-minutes: 8
         run: |
           set -euo pipefail
           pip install -U yt-dlp
-          sudo apt-get install -y -qq ffmpeg
+
+          for attempt in 1 2 3; do
+            echo "== apt attempt $attempt =="
+            if sudo DEBIAN_FRONTEND=noninteractive apt-get \
+                 -o DPkg::Lock::Timeout=60 \
+                 -o Acquire::Retries=3 \
+                 -y install ffmpeg; then
+              echo "ffmpeg installed on attempt $attempt"
+              break
+            fi
+            if [ "$attempt" = "3" ]; then
+              echo "::error::ffmpeg install failed after 3 attempts"
+              exit 1
+            fi
+            sleep 10
+          done
+
           curl -fsSL https://deno.land/install.sh | sh
           echo "$HOME/.deno/bin" >> "$GITHUB_PATH"
 
@@ -68,7 +84,7 @@ jobs:
           URLS_JSON: ${{ inputs.urls_json }}
         run: |
           echo "$URLS_JSON" > /tmp/urls.json
-          python3 - << 'PY2'
+          python3 - << 'PYINNER'
           import json, subprocess, concurrent.futures, pathlib, sys, time, urllib.request
 
           items = json.loads(open("/tmp/urls.json").read())
@@ -125,6 +141,7 @@ jobs:
                           failed.append(r)
               return failed
 
+          # === TIER 1: free proxy farm (persistent hunt) ===
           print("=== TIER 1: free proxy farm (persistent) ===", flush=True)
           PROXY_LIST_URLS = [
               "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/socks5.txt",
@@ -188,6 +205,7 @@ jobs:
           else:
               print("  no working proxy found within time window", flush=True)
 
+          # === TIER 2: WARP IPv6 backup ===
           print("\n=== TIER 2: WARP IPv6 backup ===", flush=True)
 
           def rotate_warp():
@@ -222,7 +240,7 @@ jobs:
 
           print("\n::error::All tiers exhausted (proxy farm + WARP IPv6).", flush=True)
           sys.exit(1)
-          PY2
+          PYINNER
 
       - name: Upload bundle
         timeout-minutes: 3
@@ -243,7 +261,8 @@ jobs:
       - name: Re-run failed job on a fresh runner
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
         run: |
           echo "attempt ${{ github.run_attempt }} failed; re-running on fresh runner (up to 6)"
-          gh run rerun "$RUN_ID" --failed
+          gh run rerun "$RUN_ID" --failed --repo "$GH_REPO"
