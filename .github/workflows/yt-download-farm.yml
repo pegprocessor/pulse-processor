@@ -18,14 +18,33 @@ jobs:
           echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ jammy main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
           sudo apt-get update -qq
           sudo apt-get install -y -qq cloudflare-warp
-          for i in 1 2 3 4 5; do sudo warp-cli --accept-tos registration new && break; sleep 3; done
-          sudo warp-cli --accept-tos mode proxy
-          sudo warp-cli --accept-tos connect
-          for i in $(seq 1 20); do
-            curl -s --max-time 5 -x socks5h://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep -q "warp=on" && break
-            sleep 2
+
+          echo "Registering WARP..."
+          timeout 30s sudo warp-cli --accept-tos registration new || true
+
+          echo "Setting proxy mode..."
+          timeout 15s sudo warp-cli --accept-tos mode proxy || true
+
+          echo "Connecting WARP..."
+          timeout 45s sudo warp-cli --accept-tos connect || true
+
+          echo "Waiting for warp=on (max 60s)..."
+          ok=0
+          for i in $(seq 1 15); do
+            out=$(curl -s --max-time 5 -x socks5h://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace || true)
+            if echo "$out" | grep -q "warp=on"; then
+              ok=1
+              echo "$out" | grep -E "warp=|loc="
+              break
+            fi
+            echo "not ready yet ($i/15)"
+            sleep 4
           done
-          curl -s --max-time 10 -x socks5h://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep -E "warp=|loc="
+
+          if [ "$ok" != "1" ]; then
+            echo "WARP did not report warp=on; aborting"
+            exit 1
+          fi
 
       - name: Install yt-dlp, ffmpeg and Deno
         run: |
@@ -34,7 +53,7 @@ jobs:
           curl -fsSL https://deno.land/install.sh | sh
           echo "$HOME/.deno/bin" >> $GITHUB_PATH
 
-      - name: Download all tracks in parallel (with candidate fallback + SponsorBlock)
+      - name: Download all tracks in parallel
         env:
           URLS_JSON: ${{ inputs.urls_json }}
         run: |
@@ -46,30 +65,9 @@ jobs:
           out.mkdir(exist_ok=True)
 
           def try_one(url, dest):
-              """
-              Try yt-dlp with several client sets and SponsorBlock intro removal.
-              Returns the client set name that succeeded, or None.
-              """
               client_sets = ["default,mweb", "android_vr", "web_safari,tv"]
               for clients in client_sets:
-                  # Attempt 1: with SponsorBlock intro removal (needs ffmpeg, which is installed)
-                  base = [
-                      "yt-dlp",
-                      "--proxy", "socks5h://127.0.0.1:40000",
-                      "--js-runtimes", "deno",
-                      "--remote-components", "ejs:github",
-                      "--extractor-args", f"youtube:player_client={clients}",
-                      "--sponsorblock-remove", "intro,music_offtopic",
-                      "-f", "best[ext=mp4]/best",
-                      "-o", str(out / "%(id)s.%(ext)s"),
-                      url,
-                  ]
-                  subprocess.run(base, timeout=420)
-                  if dest.exists() and dest.stat().st_size > 100_000:
-                      return f"{clients}+sponsorblock"
-                  # Attempt 2: without SponsorBlock (in case the API is unreachable or the
-                  # video has no segments and SponsorBlock errors out for some reason)
-                  base_no_sb = [
+                  subprocess.run([
                       "yt-dlp",
                       "--proxy", "socks5h://127.0.0.1:40000",
                       "--js-runtimes", "deno",
@@ -78,10 +76,9 @@ jobs:
                       "-f", "best[ext=mp4]/best",
                       "-o", str(out / "%(id)s.%(ext)s"),
                       url,
-                  ]
-                  subprocess.run(base_no_sb, timeout=300)
+                  ], timeout=300)
                   if dest.exists() and dest.stat().st_size > 100_000:
-                      return f"{clients}"
+                      return clients
               return None
 
           def dl(item):
