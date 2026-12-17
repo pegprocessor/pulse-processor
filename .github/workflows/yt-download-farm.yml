@@ -14,56 +14,32 @@ concurrency:
 
 jobs:
   download:
-    # FIX 1: ubuntu-22.04 — WARP hangs on ubuntu-latest (24.04)
     runs-on: ubuntu-22.04
-    # FIX 2: hard job ceiling — nothing can exceed 12 min total
     timeout-minutes: 12
     permissions:
       contents: read
       actions: write
     steps:
       - name: Install Cloudflare WARP
-        # FIX 3: GitHub kills the WHOLE process tree at 3 min.
-        # Shell `timeout` did not kill warp-cli's children -> 9m18s hang.
         timeout-minutes: 3
         run: |
           set -uo pipefail
-
-          echo "== apt repo =="
           curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg \
             | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
           echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ jammy main" \
             | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
           sudo apt-get update -qq
           sudo apt-get install -y -qq cloudflare-warp
-
-          echo "== register =="
           timeout -k 5 30s sudo warp-cli --accept-tos registration new || echo "register rc=$?"
-
-          echo "== proxy mode =="
           timeout -k 5 15s sudo warp-cli --accept-tos mode proxy || echo "mode rc=$?"
-
-          echo "== connect =="
           timeout -k 5 45s sudo warp-cli --accept-tos connect || echo "connect rc=$?"
-
-          echo "== wait warp=on (60s) =="
           ok=0
           for i in $(seq 1 15); do
-            out=$(curl -s --max-time 5 -x socks5h://127.0.0.1:40000 \
-              https://www.cloudflare.com/cdn-cgi/trace || true)
-            if echo "$out" | grep -q "warp=on"; then
-              ok=1
-              echo "$out" | grep -E "warp=|loc="
-              break
-            fi
-            echo "not ready ($i/15)"
-            sleep 4
+            out=$(curl -s --max-time 5 -x socks5h://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace || true)
+            if echo "$out" | grep -q "warp=on"; then ok=1; echo "$out" | grep -E "warp=|loc="; break; fi
+            echo "not ready ($i/15)"; sleep 4
           done
-
-          if [ "$ok" != "1" ]; then
-            echo "::error::WARP failed to reach warp=on"
-            exit 1
-          fi
+          if [ "$ok" != "1" ]; then echo "::error::WARP failed to reach warp=on"; exit 1; fi
           echo "WARP connected"
 
       - name: Install yt-dlp, ffmpeg and Deno
@@ -75,6 +51,23 @@ jobs:
           curl -fsSL https://deno.land/install.sh | sh
           echo "$HOME/.deno/bin" >> "$GITHUB_PATH"
 
+      # >>> THIS STEP WAS MISSING IN MY REWRITE — THIS IS THE FIX <<<
+      - name: Install bgutil POT provider (PO Token generator)
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
+          sudo apt-get install -y -qq nodejs
+          git clone --depth 1 https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git /tmp/bgutil
+          cd /tmp/bgutil/server
+          npm install --silent
+          npx tsc
+          nohup node build/main.js --port 4416 >/tmp/bgutil.log 2>&1 &
+          sleep 2
+          curl -s http://127.0.0.1:4416/ping && echo " (POT provider up)"
+          # install the matching yt-dlp plugin
+          pip install -U bgutil-ytdlp-pot-provider
+
       - name: Download all tracks in parallel
         timeout-minutes: 6
         env:
@@ -83,23 +76,22 @@ jobs:
           echo "$URLS_JSON" > /tmp/urls.json
           python3 - << 'PY'
           import json, subprocess, concurrent.futures, pathlib
-
           items = json.loads(open("/tmp/urls.json").read())
           out = pathlib.Path("downloads"); out.mkdir(exist_ok=True)
 
           def try_one(url, dest):
-              client_sets = ["default,mweb", "android_vr", "web_safari,tv"]
-              for clients in client_sets:
+              for clients in ["default,mweb", "android_vr", "web_safari,tv"]:
                   subprocess.run([
                       "yt-dlp",
                       "--proxy", "socks5h://127.0.0.1:40000",
                       "--js-runtimes", "deno",
                       "--remote-components", "ejs:github",
                       "--extractor-args", f"youtube:player_client={clients}",
+                      "--extractor-args", "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416",
                       "-f", "best[ext=mp4]/best",
                       "-o", str(out / "%(id)s.%(ext)s"),
                       url,
-                  ], timeout=180)  # FIX 4: was 300
+                  ], timeout=180)
                   if dest.exists() and dest.stat().st_size > 100_000:
                       return clients
               return None
@@ -128,9 +120,6 @@ jobs:
           path: downloads/
           compression-level: 0
 
-  # FIX 5: in-file auto-retry — no new workflow, built-in GITHUB_TOKEN,
-  # skipped entirely on healthy runs, fires only when `download` failed.
-  # Attempt 1 fails -> retry #1; attempt 2 fails -> retry #2; attempt 3 stops.
   retry:
     needs: download
     if: failure() && github.run_attempt < 3
