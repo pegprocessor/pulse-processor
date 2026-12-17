@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       urls_json:
-        description: 'JSON list of {id, url}'
+        description: 'JSON list of {id, urls: [...]} (candidates per track)'
         required: true
         type: string
 
@@ -34,7 +34,7 @@ jobs:
           curl -fsSL https://deno.land/install.sh | sh
           echo "$HOME/.deno/bin" >> $GITHUB_PATH
 
-      - name: Download all tracks in parallel
+      - name: Download all tracks in parallel (with candidate fallback)
         env:
           URLS_JSON: ${{ inputs.urls_json }}
         run: |
@@ -45,24 +45,42 @@ jobs:
           out = pathlib.Path("downloads")
           out.mkdir(exist_ok=True)
 
-          def dl(item):
-              vid, url = item["id"], item["url"]
-              dest = out / f"{vid}.mp4"
-              for attempt in range(3):
+          def try_one(url, dest):
+              """Try yt-dlp with default,mweb; if it fails, retry with android_vr; then web_safari."""
+              client_sets = ["default,mweb", "android_vr", "web_safari,tv"]
+              for clients in client_sets:
                   subprocess.run([
                       "yt-dlp",
                       "--proxy", "socks5h://127.0.0.1:40000",
                       "--js-runtimes", "deno",
                       "--remote-components", "ejs:github",
-                      "--extractor-args", "youtube:player_client=default,mweb",
+                      "--extractor-args", f"youtube:player_client={clients}",
                       "-f", "best[ext=mp4]/best",
                       "-o", str(out / "%(id)s.%(ext)s"),
-                      url
+                      url,
                   ], timeout=300)
                   if dest.exists() and dest.stat().st_size > 100_000:
-                      print("OK", vid, flush=True)
+                      return clients
+              return None
+
+          def dl(item):
+              # New format: {"id": "primary_id", "urls": ["url1", "url2", ...]}
+              # Also accepts old format: {"id": "id", "url": "url"}
+              if "urls" in item:
+                  candidates = item["urls"]
+              else:
+                  candidates = [item["url"]]
+
+              for idx, url in enumerate(candidates, 1):
+                  vid = url.split("v=")[-1].split("&")[0]
+                  dest = out / f"{vid}.mp4"
+                  clients = try_one(url, dest)
+                  if clients:
+                      print(f"OK {vid} (candidate {idx}/{len(candidates)}, client={clients})", flush=True)
                       return
-              print("FAIL", vid, flush=True)
+                  print(f"  candidate {idx} failed: {vid}", flush=True)
+
+              print(f"FAIL {item.get('id')} (all {len(candidates)} candidates failed)", flush=True)
 
           with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
               list(ex.map(dl, items))
