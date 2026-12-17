@@ -15,33 +15,31 @@ concurrency:
 jobs:
   download:
     runs-on: ubuntu-22.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       contents: read
       actions: write
     steps:
-      - name: Install Cloudflare WARP + POT provider
-        timeout-minutes: 5
+      - name: Install Cloudflare WARP + POT provider + Tor
+        timeout-minutes: 6
         run: |
           set -uo pipefail
+          # --- WARP ---
           curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg \
             | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
           echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ jammy main" \
             | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
           sudo apt-get update -qq
-          sudo apt-get install -y -qq cloudflare-warp
+          sudo apt-get install -y -qq cloudflare-warp tor
           timeout -k 5 30s sudo warp-cli --accept-tos registration new || echo "register rc=$?"
           timeout -k 5 15s sudo warp-cli --accept-tos mode proxy || echo "mode rc=$?"
           timeout -k 5 45s sudo warp-cli --accept-tos connect || echo "connect rc=$?"
 
-          ok=0
-          for i in $(seq 1 15); do
-            out=$(curl -s --max-time 5 -x socks5h://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace || true)
-            if echo "$out" | grep -q "warp=on"; then ok=1; echo "$out" | grep -E "^ip=|^loc="; break; fi
-            echo "waiting warp=on ($i/15)"; sleep 3
-          done
-          if [ "$ok" != "1" ]; then echo "::error::initial WARP connect failed"; exit 1; fi
+          # --- Tor (SOCKS5 on 9050) ---
+          sudo systemctl start tor || true
+          sleep 2
 
+          # --- POT provider ---
           curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash - >/dev/null 2>&1
           sudo apt-get install -y -qq nodejs
           git clone --depth 1 https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git /tmp/bgutil
@@ -62,14 +60,14 @@ jobs:
           curl -fsSL https://deno.land/install.sh | sh
           echo "$HOME/.deno/bin" >> "$GITHUB_PATH"
 
-      - name: Download all tracks (IPv6 + WARP re-registration rotation)
-        timeout-minutes: 9
+      - name: Download all tracks (multi-provider fallback)
+        timeout-minutes: 12
         env:
           URLS_JSON: ${{ inputs.urls_json }}
         run: |
           echo "$URLS_JSON" > /tmp/urls.json
           python3 - << 'PY'
-          import json, subprocess, concurrent.futures, pathlib, sys, time
+          import json, subprocess, concurrent.futures, pathlib, sys, time, os
 
           items = json.loads(open("/tmp/urls.json").read())
           out = pathlib.Path("downloads"); out.mkdir(exist_ok=True)
@@ -94,29 +92,44 @@ jobs:
                   time.sleep(2)
               return None
 
-          def try_one(url, dest):
-              for clients in ["default,mweb", "android_vr", "web_safari,tv"]:
-                  proc = subprocess.run([
-                      "yt-dlp",
-                      "--proxy", "socks5h://127.0.0.1:40000",
-                      "--js-runtimes", "deno",
-                      "--remote-components", "ejs:github",
-                      "--extractor-args", f"youtube:player_client={clients}",
-                      "--extractor-args", "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416",
-                      "-f", "best[ext=mp4]/best",
-                      "-o", str(out / "%(id)s.%(ext)s"),
-                      url,
-                  ], capture_output=True, text=True, timeout=180)
-                  combined = (proc.stdout or "") + (proc.stderr or "")
-                  if "The page needs to be reloaded" in combined:
-                      return "__RATELIMIT__"
-                  if "Sign in to confirm" in combined:
-                      return "__LOGIN__"
-                  if dest.exists() and dest.stat().st_size > 100_000:
-                      return clients
-              return None
+          # Tier 1-3: proxy-based attempts
+          PROXY_MODES = [
+              ("warp", "socks5h://127.0.0.1:40000"),
+              ("tor", "socks5h://127.0.0.1:9050"),
+          ]
 
-          def download_all():
+          # Tier 4: android_vr client (no proxy, JS-less, POT only)
+          CLIENT_MODES = [
+              ("android_vr", ["android_vr"]),
+              ("web_safari", ["web_safari,tv"]),
+              ("default", ["default,mweb"]),
+          ]
+
+          def try_one(url, dest, proxy=None, clients=None, timeout=120):
+              cmd = [
+                  "yt-dlp",
+                  "--js-runtimes", "deno",
+                  "--remote-components", "ejs:github",
+                  "--extractor-args", "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416",
+                  "-f", "best[ext=mp4]/best",
+                  "-o", str(out / "%(id)s.%(ext)s"),
+                  url,
+              ]
+              if proxy:
+                  cmd += ["--proxy", proxy]
+              if clients:
+                  cmd += ["--extractor-args", f"youtube:player_client={clients}"]
+              proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+              combined = (proc.stdout or "") + (proc.stderr or "")
+              if dest.exists() and dest.stat().st_size > 100_000:
+                  return True, combined[:200]
+              if "The page needs to be reloaded" in combined:
+                  return False, "__RATELIMIT__"
+              if "Sign in to confirm" in combined:
+                  return False, "__LOGIN__"
+              return False, combined[:200]
+
+          def download_all(proxy=None, clients=None, label=""):
               failed = []
               def dl(item):
                   candidates = item["urls"] if "urls" in item else [item["url"]]
@@ -125,56 +138,55 @@ jobs:
                       dest = out / f"{vid}.mp4"
                       if dest.exists() and dest.stat().st_size > 100_000:
                           print(f"OK {vid} (cached)", flush=True); return None
-                      for _ in range(2):
-                          res = try_one(url, dest)
-                          if res in ("__RATELIMIT__", "__LOGIN__"):
-                              return res
-                          if res:
-                              print(f"OK {vid} (candidate {idx}/{len(candidates)}, client={res})", flush=True)
-                              return None
-                      print(f"  candidate {idx} failed: {vid}", flush=True)
+                      ok, msg = try_one(url, dest, proxy, clients)
+                      if ok:
+                          print(f"OK {vid} (candidate {idx}/{len(candidates)}, {label})", flush=True)
+                          return None
+                      print(f"  candidate {idx} failed: {vid} ({msg})", flush=True)
                   return item.get("id") or "unknown"
-              with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+              with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
                   for r in ex.map(dl, items):
-                      if r in ("__RATELIMIT__", "__LOGIN__"):
-                          return [r]
                       if r:
                           failed.append(r)
               return failed
 
-          MAX_ROTATIONS = 8
-          for rot in range(1, MAX_ROTATIONS + 1):
-              print(f"\n=== ROTATION {rot}/{MAX_ROTATIONS} ===", flush=True)
-              first = items[0]
-              f_url = first["urls"][0] if "urls" in first else first["url"]
-              f_vid = f_url.split("v=")[-1].split("&")[0]
-              probe = try_one(f_url, out / f"{f_vid}.mp4")
-              if probe in ("__RATELIMIT__", "__LOGIN__"):
-                  print(f"Probe blocked ({probe}) on rotation {rot}; re-registering WARP...", flush=True)
-                  new_ip = rotate_warp()
-                  print(f"New WARP IP after rotation: {new_ip}", flush=True)
-                  continue
-              if probe is None:
-                  print(f"Probe failed non-block on rotation {rot}; re-registering...", flush=True)
-                  rotate_warp()
-                  continue
-
-              failed = download_all()
-              if failed and failed[0] in ("__RATELIMIT__", "__LOGIN__"):
-                  print(f"Blocked mid-batch ({failed[0]}); re-registering WARP...", flush=True)
-                  rotate_warp()
-                  continue
+          # === Main fallback chain ===
+          # Step 1: WARP rotation x 3
+          print("=== TIER 1: WARP rotation x3 ===", flush=True)
+          for rot in range(1, 4):
+              print(f"\n--- WARP rotation {rot}/3 ---", flush=True)
+              failed = download_all(proxy="socks5h://127.0.0.1:40000", label=f"warp-r{rot}")
               if not failed:
-                  print(f"\nALL TRACKS DOWNLOADED on rotation {rot}.", flush=True)
-                  sys.exit(0)
-              print(f"\nPartial: {len(failed)} failed: {failed}. Rotating and retrying those...", flush=True)
+                  print("ALL DONE via WARP", flush=True); sys.exit(0)
               rotate_warp()
-              missing_ids = set(failed)
-              items = [it for it in items if it.get("id") in missing_ids]
-              if not items:
-                  sys.exit(0)
 
-          print(f"\n::error::Exhausted {MAX_ROTATIONS} WARP re-registrations without full success.", flush=True)
+          # Step 2: Tor rotation x 2
+          print("\n=== TIER 2: Tor rotation x2 ===", flush=True)
+          for rot in range(1, 3):
+              print(f"\n--- Tor rotation {rot}/2 ---", flush=True)
+              failed = download_all(proxy="socks5h://127.0.0.1:9050", label=f"tor-r{rot}")
+              if not failed:
+                  print("ALL DONE via Tor", flush=True); sys.exit(0)
+              subprocess.run(["sudo", "systemctl", "restart", "tor"], timeout=15, capture_output=True)
+              time.sleep(5)
+
+          # Step 3: android_vr client (no proxy, JS-less, POT only) - PROVEN EFFECTIVE
+          print("\n=== TIER 3: android_vr + POT (no proxy, JS-less) ===", flush=True)
+          for cname, clients in CLIENT_MODES:
+              print(f"\n--- Client mode: {cname} ---", flush=True)
+              failed = download_all(proxy=None, clients=clients, label=f"client-{cname}")
+              if not failed:
+                  print(f"ALL DONE via {cname}", flush=True); sys.exit(0)
+
+          # Step 4: Last resort - WARP + android_vr combined
+          print("\n=== TIER 4: WARP + android_vr combined ===", flush=True)
+          for rot in range(1, 3):
+              rotate_warp()
+              failed = download_all(proxy="socks5h://127.0.0.1:40000", clients=["android_vr"], label=f"warp+vr-r{rot}")
+              if not failed:
+                  print("ALL DONE via WARP+android_vr", flush=True); sys.exit(0)
+
+          print("\n::error::All tiers exhausted.", flush=True)
           sys.exit(1)
           PY
 
