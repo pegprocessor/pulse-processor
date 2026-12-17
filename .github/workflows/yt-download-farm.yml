@@ -1,110 +1,277 @@
-name: YT Bulk Download Farm
+name: yt-download-farm
 
 on:
   workflow_dispatch:
     inputs:
-      urls_json:
-        description: 'JSON list of {id, urls: [...]} (candidates per track)'
+      job_id:
+        description: "Job ID (e.g. SR-RWCY7U6RB)"
         required: true
         type: string
+      payload:
+        description: "JSON payload: [{id, urls:[...], artist, title}, ...]"
+        required: true
+        type: string
+      clip_seconds:
+        description: "Clip length in seconds"
+        required: false
+        default: "45"
+        type: string
+
+concurrency:
+  group: yt-download-farm-${{ github.event.inputs.job_id }}
+  cancel-in-progress: false
 
 jobs:
   download:
-    runs-on: ubuntu-latest
+    name: download
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+
+    env:
+      JOB_ID: ${{ github.event.inputs.job_id }}
+      PAYLOAD_JSON: ${{ github.event.inputs.payload }}
+      CLIP_SECONDS: ${{ github.event.inputs.clip_seconds }}
+      PYTHONUNBUFFERED: "1"
+
     steps:
-      - name: Install Cloudflare WARP
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate payload
+        timeout-minutes: 1
         run: |
-          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
-          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ jammy main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+          set -euo pipefail
+          echo "$PAYLOAD_JSON" > payload.json
+          python3 - <<'PY'
+          import json, os, sys
+          p = json.load(open("payload.json"))
+          if not isinstance(p, list) or not p:
+              sys.exit("payload must be a non-empty list")
+          for i, item in enumerate(p):
+              if "id" not in item or "urls" not in item or not item["urls"]:
+                  sys.exit(f"item {i} missing id/urls")
+          print(f"payload OK: {len(p)} tracks, candidates per track: {[len(x['urls']) for x in p]}")
+          PY
+
+      # ---------------------------------------------------------------
+      # WARP — pinned runner + hard step timeout so it can NEVER hang
+      # ---------------------------------------------------------------
+      - name: Install Cloudflare WARP
+        timeout-minutes: 3
+        run: |
+          set -uo pipefail
+
+          echo "== Adding Cloudflare apt repo =="
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg \
+            | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ jammy main" \
+            | sudo tee /etc/apt/sources.list.d/cloudflare-client.list >/dev/null
+
+          echo "== apt update + install =="
           sudo apt-get update -qq
-          sudo apt-get install -y -qq cloudflare-warp
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq cloudflare-warp
 
-          echo "Registering WARP..."
-          timeout 30s sudo warp-cli --accept-tos registration new || true
+          echo "== Register (30s cap) =="
+          timeout 30s warp-cli --accept-tos registration new || echo "register rc=$?"
 
-          echo "Setting proxy mode..."
-          timeout 15s sudo warp-cli --accept-tos mode proxy || true
+          echo "== Connect (45s cap) =="
+          timeout 45s warp-cli --accept-tos connect || echo "connect rc=$?"
 
-          echo "Connecting WARP..."
-          timeout 45s sudo warp-cli --accept-tos connect || true
-
-          echo "Waiting for warp=on (max 60s)..."
+          echo "== Verify warp=on (60s max) =="
           ok=0
-          for i in $(seq 1 15); do
-            out=$(curl -s --max-time 5 -x socks5h://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace || true)
-            if echo "$out" | grep -q "warp=on"; then
+          for i in $(seq 1 12); do
+            status="$(warp-cli --accept-tos status 2>&1 || true)"
+            echo "[$i/12] $status"
+            if echo "$status" | grep -qi "Connected"; then
               ok=1
-              echo "$out" | grep -E "warp=|loc="
               break
             fi
-            echo "not ready yet ($i/15)"
-            sleep 4
+            sleep 5
           done
 
           if [ "$ok" != "1" ]; then
-            echo "WARP did not report warp=on; aborting"
+            echo "::error::WARP failed to connect within timeout"
             exit 1
           fi
+          echo "WARP connected ✓"
 
+      # ---------------------------------------------------------------
+      # Toolchain
+      # ---------------------------------------------------------------
       - name: Install yt-dlp, ffmpeg and Deno
+        timeout-minutes: 4
         run: |
-          pip install -U yt-dlp
-          sudo apt-get install -y -qq ffmpeg
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ffmpeg python3-pip
+          python3 -m pip install --quiet --upgrade yt-dlp
+          yt-dlp --version
+          ffmpeg -version | head -n1
           curl -fsSL https://deno.land/install.sh | sh
-          echo "$HOME/.deno/bin" >> $GITHUB_PATH
+          echo "$HOME/.deno/bin" >> "$GITHUB_PATH"
 
+      # ---------------------------------------------------------------
+      # Download all tracks in parallel with candidate fallbacks
+      # ---------------------------------------------------------------
       - name: Download all tracks in parallel
-        env:
-          URLS_JSON: ${{ inputs.urls_json }}
+        timeout-minutes: 5
         run: |
-          echo "$URLS_JSON" > /tmp/urls.json
-          python3 - << 'PY'
-          import json, subprocess, concurrent.futures, pathlib
-          items = json.loads(open("/tmp/urls.json").read())
-          out = pathlib.Path("downloads")
-          out.mkdir(exist_ok=True)
+          set -uo pipefail
+          mkdir -p downloads
 
-          def try_one(url, dest):
-              client_sets = ["default,mweb", "android_vr", "web_safari,tv"]
-              for clients in client_sets:
-                  subprocess.run([
-                      "yt-dlp",
-                      "--proxy", "socks5h://127.0.0.1:40000",
-                      "--js-runtimes", "deno",
-                      "--remote-components", "ejs:github",
-                      "--extractor-args", f"youtube:player_client={clients}",
-                      "-f", "best[ext=mp4]/best",
-                      "-o", str(out / "%(id)s.%(ext)s"),
-                      url,
-                  ], timeout=300)
-                  if dest.exists() and dest.stat().st_size > 100_000:
-                      return clients
-              return None
+          python3 - <<'PY'
+          import json, os, subprocess, sys, concurrent.futures, pathlib, time
+
+          payload = json.load(open("payload.json"))
+          outdir = pathlib.Path("downloads")
+          outdir.mkdir(exist_ok=True)
+
+          CLIENT_SETS = [
+              "default,mweb",
+              "android_vr",
+              "web_safari,tv",
+          ]
+
+          def try_one(url, dest, client):
+              cmd = [
+                  "yt-dlp",
+                  "--no-playlist",
+                  "--no-warnings",
+                  "--retries", "2",
+                  "--fragment-retries", "2",
+                  "--socket-timeout", "20",
+                  "--extractor-args", f"youtube:player_client={client}",
+                  "-f", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+                  "--merge-output-format", "mp4",
+                  "-o", str(dest),
+                  url,
+              ]
+              try:
+                  r = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+                  return r.returncode == 0 and dest.exists() and dest.stat().st_size > 0
+              except subprocess.TimeoutExpired:
+                  return False
 
           def dl(item):
-              if "urls" in item:
-                  candidates = item["urls"]
-              else:
-                  candidates = [item["url"]]
+              tid = item["id"]
+              urls = item.get("urls") or []
+              dest = outdir / f"{tid}.mp4"
+              if dest.exists():
+                  dest.unlink()
+              total = len(urls)
+              for ci, url in enumerate(urls, 1):
+                  for client in CLIENT_SETS:
+                      if try_one(url, dest, client):
+                          print(f"OK {tid} (candidate {ci}/{total}, client={client})", flush=True)
+                          return (tid, True, ci, client)
+                  print(f"  candidate {ci} failed: {tid}", flush=True)
+              print(f"FAIL {tid} (all {total} candidates failed)", flush=True)
+              return (tid, False, 0, None)
 
-              for idx, url in enumerate(candidates, 1):
-                  vid = url.split("v=")[-1].split("&")[0]
-                  dest = out / f"{vid}.mp4"
-                  clients = try_one(url, dest)
-                  if clients:
-                      print(f"OK {vid} (candidate {idx}/{len(candidates)}, client={clients})", flush=True)
-                      return
-                  print(f"  candidate {idx} failed: {vid}", flush=True)
+          results = []
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+              for r in ex.map(dl, payload):
+                  results.append(r)
 
-              print(f"FAIL {item.get('id')} (all {len(candidates)} candidates failed)", flush=True)
+          ok = sum(1 for _, s, _, _ in results if s)
+          print(f"SUMMARY: {ok}/{len(payload)} downloaded")
+          for tid, s, ci, cl in results:
+              print(f"  {tid}: {'OK' if s else 'FAIL'} candidate={ci} client={cl}")
 
-          with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
-              list(ex.map(dl, items))
+          if ok < len(payload):
+              # allow partial; worker decides threshold
+              print("::warning::partial download")
           PY
 
+      # ---------------------------------------------------------------
+      # Cut 45s clips with librosa + 30s minimum start clamp
+      # ---------------------------------------------------------------
+      - name: Cut clips
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet librosa soundfile numpy
+          python3 - <<'PY'
+          import json, pathlib, subprocess, os
+          import numpy as np
+          import librosa
+
+          payload = json.load(open("payload.json"))
+          clip_s = int(os.environ.get("CLIP_SECONDS", "45"))
+          outdir = pathlib.Path("clips")
+          outdir.mkdir(exist_ok=True)
+
+          for item in payload:
+              tid = item["id"]
+              src = pathlib.Path("downloads") / f"{tid}.mp4"
+              if not src.exists():
+                  continue
+              try:
+                  y, sr = librosa.load(str(src), sr=22050, mono=True)
+                  length = len(y) / sr
+                  # simple energy-based start detection
+                  hop = 512
+                  rms = librosa.feature.rms(y=y, hop_length=hop)[0]
+                  thresh = rms.max() * 0.15
+                  idx = np.argmax(rms > thresh)
+                  start = idx * hop / sr
+                  # 30s minimum clamp (and <=25% of length)
+                  min_start = min(30, int(length * 0.25))
+                  if start < min_start:
+                      start = min_start
+                  if start + clip_s > length:
+                      start = max(0, length - clip_s)
+                  dst = outdir / f"{tid}.mp4"
+                  subprocess.run([
+                      "ffmpeg", "-y", "-ss", f"{start:.2f}", "-i", str(src),
+                      "-t", str(clip_s), "-c", "copy", str(dst)
+                  ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                  print(f"CLIP {tid}: start={start:.2f}s length={length:.1f}s")
+              except Exception as e:
+                  print(f"CLIP FAIL {tid}: {e}")
+          PY
+
+      # ---------------------------------------------------------------
+      # Bundle + upload
+      # ---------------------------------------------------------------
+      - name: Bundle
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          zip -r "${JOB_ID}.zip" clips downloads -x '*.part' || true
+          ls -la "${JOB_ID}.zip"
+
       - name: Upload bundle
-        uses: actions/upload-artifact@v4
-        with:
-          name: bulk-download
-          path: downloads/
-          compression-level: 0
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          echo "Uploading ${JOB_ID}.zip to R2..."
+          python3 - <<'PY'
+          import os, boto3, sys
+          from pathlib import Path
+          job = os.environ["JOB_ID"]
+          key = f"autobingo/{job}.zip"
+          s3 = boto3.client(
+              "s3",
+              endpoint_url=os.environ.get("R2_ENDPOINT"),
+              aws_access_key_id=os.environ.get("R2_ACCESS_KEY_ID"),
+              aws_secret_access_key=os.environ.get("R2_SECRET_ACCESS_KEY"),
+              region_name="auto",
+          )
+          bucket = os.environ["R2_BUCKET"]
+          s3.upload_file(f"{job}.zip", bucket, key)
+          print(f"Uploaded: {key}")
+          PY
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+
+      - name: Ready marker
+        timeout-minutes: 1
+        run: |
+          echo "=== ${JOB_ID} READY ==="
