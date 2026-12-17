@@ -78,32 +78,37 @@ jobs:
           curl -fsSL https://deno.land/install.sh | sh
           echo "$HOME/.deno/bin" >> "$GITHUB_PATH"
 
-      - name: Download all tracks (WARP -> Cobalt relays -> Invidious -> Piped)
+      - name: Download all tracks (WARP multi-client -> Cobalt relays -> Invidious -> Piped)
         timeout-minutes: 22
         env:
           URLS_JSON: ${{ inputs.urls_json }}
         run: |
           echo "$URLS_JSON" > /tmp/urls.json
           python3 - << 'PYINNER'
-          import json, subprocess, concurrent.futures, pathlib, sys, time, urllib.request, urllib.error
+          import json, subprocess, concurrent.futures, pathlib, sys, time, urllib.request, re
 
           items = json.loads(open("/tmp/urls.json").read())
           out = pathlib.Path("downloads"); out.mkdir(exist_ok=True)
-          FORMAT = "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b"
+          FORMAT = "bv*+ba/b"
           DEADLINE = time.time() + 20 * 60
 
           def vid_of(url):
               return url.split("v=")[-1].split("&")[0]
 
-          # ---------- WARP tier (yt-dlp) ----------
-          def ytdlp_try(url, dest, proxy=None, clients="web,mweb", timeout=45):
+          # Try multiple player_clients on the same clean WARP IP.
+          # web,mweb passed LOGIN_REQUIRED but gave __FORMAT__ (SABR/GVS only).
+          # tv / web_safari / android_vr / ios return direct formats.
+          CLIENT_SEQ = ["tv", "web_safari", "android_vr", "ios", "tv_embedded", "web_embedded", "mweb", "web"]
+
+          def ytdlp_one_client(url, dest, proxy, client, timeout=60):
               cmd = [
                   "yt-dlp",
                   "--js-runtimes", "deno",
                   "--remote-components", "ejs:github",
-                  "--extractor-args", f"youtube:player_client={clients};fetch_pot=always",
+                  "--extractor-args", f"youtube:player_client={client};fetch_pot=always",
                   "--extractor-args", "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416",
                   "-f", FORMAT,
+                  "--merge-output-format", "mp4",
                   "-o", str(out / "%(id)s.%(ext)s"),
                   "--no-warnings",
                   url,
@@ -116,14 +121,29 @@ jobs:
                   return False, "__TIMEOUT__"
               combined = (proc.stdout or "") + (proc.stderr or "")
               if dest.exists() and dest.stat().st_size > 100_000:
-                  return True, "ok"
+                  return True, client
               if "The page needs to be reloaded" in combined:
                   return False, "__RATELIMIT__"
               if "Sign in to confirm" in combined:
                   return False, "__LOGIN__"
               if "Requested format is not available" in combined:
                   return False, "__FORMAT__"
-              return False, combined[-160:]
+              if "403" in combined:
+                  return False, "__403__"
+              return False, combined[-120:]
+
+          def warp_try_all_clients(url, dest, proxy="socks5h://127.0.0.1:40000"):
+              last = ""
+              for client in CLIENT_SEQ:
+                  if time.time() > DEADLINE:
+                      return False, "__DEADLINE__"
+                  ok, msg = ytdlp_one_client(url, dest, proxy, client)
+                  if ok:
+                      return True, f"warp:{client}"
+                  last = msg
+                  # Fast-fail on hard IP block across clients? Still try next client
+                  # but skip remaining clients if repeatedly rate-limited
+              return False, last
 
           # ---------- relay download helper ----------
           def curl_download(url, dest, max_time=150):
@@ -136,55 +156,88 @@ jobs:
 
           # ---------- Cobalt community relays ----------
           _COBALT = {"t": 0, "urls": []}
+
+          def curl_text(url, timeout=20):
+              try:
+                  r = subprocess.run(["curl", "-sL", "--max-time", str(timeout),
+                                      "-H", "User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+                                      "-H", "Accept: application/json, text/plain, */*",
+                                      url], capture_output=True, text=True, timeout=timeout+10)
+                  return r.stdout or ""
+              except Exception:
+                  return ""
+
+          def walk_http(o, urls):
+              if isinstance(o, str) and o.startswith("http"):
+                  urls.append(o.rstrip("/"))
+              elif isinstance(o, dict):
+                  for v in o.values(): walk_http(v, urls)
+              elif isinstance(o, list):
+                  for v in o: walk_http(v, urls)
+
           def cobalt_instances():
               if _COBALT["urls"] and time.time() - _COBALT["t"] < 300:
                   return _COBALT["urls"]
               urls = []
-              for api in ["https://cobalt.directory/api/working?type=api",
-                          "https://cobalt.directory/api/tests"]:
+              sources = [
+                  "https://instances.cobalt.best/api/instances.json",
+                  "https://instances.cobalt.best/instances.json",
+                  "https://cobalt.directory/api/working?type=api",
+                  "https://cobalt.directory/api/tests",
+              ]
+              for u in sources:
+                  txt = curl_text(u, 20)
+                  if not txt:
+                      continue
                   try:
-                      req = urllib.request.Request(api, headers={"User-Agent": "Mozilla/5.0"})
-                      with urllib.request.urlopen(req, timeout=20) as r:
-                          data = json.loads(r.read().decode("utf-8", "ignore"))
-                      def walk(o):
-                          if isinstance(o, str) and o.startswith("http"):
-                              urls.append(o.rstrip("/"))
-                          elif isinstance(o, dict):
-                              for v in o.values(): walk(v)
-                          elif isinstance(o, list):
-                              for v in o: walk(v)
-                      walk(data)
-                  except Exception as e:
-                      print(f"  cobalt.directory {api}: {e}", flush=True)
+                      data = json.loads(txt)
+                      walk_http(data, urls)
+                  except Exception:
+                      # regex fallback for any http urls
+                      for m in re.findall(r'https?://[^\s"\'<>\\]+', txt):
+                          urls.append(m.rstrip("/"))
+              # filter out obvious non-instance URLs
+              skip = ("github.com", "discord.gg", "twitter.com", "x.com", "cobalt.directory",
+                      "cobalt.best", "google.com", "youtube.com", "cloudflare.com", "w3.org")
               uniq = []
               for u in urls:
-                  if u not in uniq: uniq.append(u)
+                  if any(s in u.lower() for s in skip):
+                      continue
+                  if u not in uniq:
+                      uniq.append(u)
               _COBALT["t"] = time.time(); _COBALT["urls"] = uniq
               return uniq
 
           def cobalt_try(url, dest):
               insts = cobalt_instances()
-              print(f"  cobalt.directory: {len(insts)} instance URLs", flush=True)
+              print(f"  cobalt instances: {len(insts)}", flush=True)
               stop = time.time() + 120
-              for inst in insts[:60]:
+              for inst in insts[:80]:
                   if time.time() > stop or time.time() > DEADLINE: break
+                  # Cobalt v10 API: POST / with JSON
                   payload = {"url": url, "videoQuality": "720",
                              "filenameStyle": "basic", "downloadMode": "auto"}
+                  body = json.dumps(payload)
                   try:
-                      req = urllib.request.Request(
-                          inst + "/", data=json.dumps(payload).encode(), method="POST",
-                          headers={"Accept": "application/json",
-                                   "Content-Type": "application/json",
-                                   "User-Agent": "Mozilla/5.0"})
-                      with urllib.request.urlopen(req, timeout=20) as r:
-                          res = json.loads(r.read().decode("utf-8", "ignore"))
+                      r = subprocess.run([
+                          "curl", "-sL", "--max-time", "25",
+                          "-X", "POST",
+                          "-H", "Accept: application/json",
+                          "-H", "Content-Type: application/json",
+                          "-H", "User-Agent: Mozilla/5.0",
+                          "-d", body, inst + "/"
+                      ], capture_output=True, text=True, timeout=40)
+                      res = json.loads(r.stdout or "{}")
                   except Exception:
                       continue
                   st = res.get("status")
                   dl = None
-                  if st in ("tunnel", "redirect"): dl = res.get("url")
-                  elif st == "picker" and res.get("picker"): dl = res["picker"][0].get("url")
-                  if not dl: continue
+                  if st in ("tunnel", "redirect"):
+                      dl = res.get("url")
+                  elif st == "picker" and res.get("picker"):
+                      dl = res["picker"][0].get("url")
+                  if not dl:
+                      continue
                   if curl_download(dl, dest):
                       return True, f"cobalt:{inst}"
               return False, "__COBALT_FAIL__"
@@ -195,58 +248,51 @@ jobs:
               if _INV["urls"] and time.time() - _INV["t"] < 300:
                   return _INV["urls"]
               urls = []
-              for api in ["https://api.invidious.io/instances.json?sort_by=health",
-                          "https://instances.invidious.io/api/v1/instances.json"]:
+              for api in ["https://api.invidious.io/instances.json?sort_by=health"]:
                   try:
                       req = urllib.request.Request(api, headers={"User-Agent": "Mozilla/5.0"})
                       with urllib.request.urlopen(req, timeout=20) as r:
                           data = json.loads(r.read().decode("utf-8", "ignore"))
-                      def walk(o):
-                          if isinstance(o, str) and o.startswith("http"):
-                              urls.append(o.rstrip("/"))
-                          elif isinstance(o, dict):
-                              for v in o.values(): walk(v)
-                          elif isinstance(o, list):
-                              for v in o: walk(v)
-                      walk(data)
+                      walk_http(data, urls)
                   except Exception as e:
                       print(f"  invidious {api}: {e}", flush=True)
               uniq = []
               for u in urls:
-                  if u not in uniq: uniq.append(u)
+                  if "invidious" in u.lower() and u not in uniq:
+                      uniq.append(u)
               _INV["t"] = time.time(); _INV["urls"] = uniq
               return uniq
 
           def invidious_try(url, dest):
               vid = vid_of(url)
               insts = invidious_instances()
-              print(f"  invidious: {len(insts)} instance URLs", flush=True)
+              print(f"  invidious instances: {len(insts)}", flush=True)
               stop = time.time() + 120
               for inst in insts[:60]:
                   if time.time() > stop or time.time() > DEADLINE: break
-                  dl = f"{inst}/latest_version?id={vid}&itag=18&local=true"
-                  if curl_download(dl, dest, max_time=150):
-                      return True, f"invidious:{inst}"
+                  for itag in ("18", "22"):
+                      dl = f"{inst}/latest_version?id={vid}&itag={itag}&local=true"
+                      if curl_download(dl, dest, max_time=120):
+                          return True, f"invidious:{inst}:itag{itag}"
               return False, "__INVIDIOUS_FAIL__"
 
-          # ---------- Piped public instances ----------
+          # ---------- Piped ----------
           _PIPED = {"t": 0, "urls": []}
           def piped_instances():
               if _PIPED["urls"] and time.time() - _PIPED["t"] < 300:
                   return _PIPED["urls"]
               urls = []
-              for api in ["https://piped-instances.kavin.rocks/",
-                          "https://piped-instances.kavin.rocks"]:
+              for api in ["https://piped-instances.kavin.rocks/"]:
+                  txt = curl_text(api, 20)
+                  if not txt: continue
                   try:
-                      req = urllib.request.Request(api, headers={"User-Agent": "Mozilla/5.0"})
-                      with urllib.request.urlopen(req, timeout=20) as r:
-                          data = json.loads(r.read().decode("utf-8", "ignore"))
+                      data = json.loads(txt)
                       if isinstance(data, list):
                           for inst in data:
                               if isinstance(inst, dict) and inst.get("api_url"):
                                   urls.append(inst["api_url"].rstrip("/"))
-                  except Exception as e:
-                      print(f"  piped {api}: {e}", flush=True)
+                  except Exception:
+                      pass
               uniq = []
               for u in urls:
                   if u not in uniq: uniq.append(u)
@@ -256,7 +302,7 @@ jobs:
           def piped_try(url, dest):
               vid = vid_of(url)
               insts = piped_instances()
-              print(f"  piped: {len(insts)} instance URLs", flush=True)
+              print(f"  piped instances: {len(insts)}", flush=True)
               stop = time.time() + 120
               for inst in insts[:60]:
                   if time.time() > stop or time.time() > DEADLINE: break
@@ -292,7 +338,7 @@ jobs:
                           return None
                       ok, msg = fn(url, dest)
                       if ok:
-                          print(f"OK {vid} (candidate {idx}/{len(candidates)}, {name})", flush=True)
+                          print(f"OK {vid} (candidate {idx}/{len(candidates)}, {name} -> {msg})", flush=True)
                           return None
                       print(f"  candidate {idx} failed: {vid} ({msg})", flush=True)
                   return item.get("id") or "unknown"
@@ -321,11 +367,11 @@ jobs:
                   time.sleep(2)
               return None
 
-          # --- TIER 1: WARP ---
-          print("=== TIER 1: WARP IPv6 rotation x3 ===", flush=True)
+          # --- TIER 1: WARP multi-client ---
+          print("=== TIER 1: WARP IPv6 multi-client x3 ===", flush=True)
           for rot in range(1, 4):
               print(f"\n--- WARP rotation {rot}/3 ---", flush=True)
-              failed = run_tier("warp", lambda u, d: ytdlp_try(u, d, proxy="socks5h://127.0.0.1:40000"))
+              failed = run_tier("warp", lambda u, d: warp_try_all_clients(u, d, "socks5h://127.0.0.1:40000"))
               if not failed:
                   print("ALL DONE via WARP", flush=True); sys.exit(0)
               rotate_warp()
