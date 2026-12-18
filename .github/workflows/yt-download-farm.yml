@@ -394,6 +394,10 @@ jobs:
           if not failed:
               print("ALL DONE via Piped", flush=True); sys.exit(0)
 
+          count = len(list(out.glob("*.mp4")))
+          if count > 0:
+              print(f"\n::warning::Partial success: {count} tracks downloaded. Proceeding with artifact upload.", flush=True)
+              sys.exit(0)
           print("\n::error::All tiers exhausted (WARP + Cobalt relays + Invidious + Piped).", flush=True)
           sys.exit(1)
           PYINNER
