@@ -15,7 +15,7 @@ concurrency:
 jobs:
   download:
     runs-on: ubuntu-22.04
-    timeout-minutes: 35
+    timeout-minutes: 45
     permissions:
       contents: read
       actions: write
@@ -79,7 +79,7 @@ jobs:
           echo "$HOME/.deno/bin" >> "$GITHUB_PATH"
 
       - name: Download all tracks (WARP multi-client -> Cobalt relays -> Invidious -> Piped)
-        timeout-minutes: 22
+        timeout-minutes: 30
         env:
           URLS_JSON: ${{ inputs.urls_json }}
         run: |
@@ -89,8 +89,8 @@ jobs:
 
           items = json.loads(open("/tmp/urls.json").read())
           out = pathlib.Path("downloads"); out.mkdir(exist_ok=True)
-          FORMAT = "bv*+ba/b"
-          DEADLINE = time.time() + 20 * 60
+          FORMAT = "bv*[ext=mp4][height<=480]+ba[ext=m4a]/b[ext=mp4][height<=480]/bv*[height<=480]+ba/b[height<=480]/b"
+          DEADLINE = time.time() + 26 * 60
 
           def vid_of(url):
               return url.split("v=")[-1].split("&")[0]
